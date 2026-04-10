@@ -411,6 +411,7 @@ def convert_session(
     include_subagents: bool = True,
     include_tool_results: bool = True,
     compact: bool = False,
+    user_only: bool = False,
 ) -> str:
     """Convert a full session to Markdown."""
     messages = parse_messages(session.path)
@@ -496,7 +497,7 @@ def convert_session(
                 isinstance(b, dict) and b.get("type") == "tool_result"
                 for b in content
             ):
-                if not compact and include_tool_results:
+                if not compact and not user_only and include_tool_results:
                     formatted = format_content(content)
                     if formatted.strip():
                         lines.append(f"<details><summary>Tool Result</summary>\n\n{formatted}\n\n</details>\n")
@@ -510,7 +511,12 @@ def convert_session(
             if formatted.strip():
                 lines.append(f"## User\n\n{formatted}\n")
 
+            if user_only:
+                continue
+
         elif role == "assistant":
+            if user_only:
+                continue
             if compact:
                 # Separate text blocks from tool_use blocks
                 text_parts = []
@@ -670,6 +676,10 @@ def main() -> None:
         help="Compact output: tool calls as one-liners, no tool results, no code blocks",
     )
     parser.add_argument(
+        "--user-only", "-u", action="store_true",
+        help="Only output user messages (no assistant responses, tools, or subagents)",
+    )
+    parser.add_argument(
         "--output-dir", "-d", help="Output directory (for --all mode)"
     )
 
@@ -691,12 +701,13 @@ def main() -> None:
     include_subagents = not args.no_subagents
     include_tool_results = not args.no_tool_results
     compact = args.compact
+    user_only = args.user_only
 
     if args.all:
         out_dir = Path(args.output_dir) if args.output_dir else Path(".")
         out_dir.mkdir(parents=True, exist_ok=True)
         for s in sessions:
-            md = convert_session(s, include_subagents, include_tool_results, compact)
+            md = convert_session(s, include_subagents, include_tool_results, compact, user_only)
             ts = ""
             if s.timestamp:
                 try:
@@ -723,7 +734,7 @@ def main() -> None:
             print("Use --list to see available sessions.", file=sys.stderr)
             sys.exit(1)
 
-    md = convert_session(session, include_subagents, include_tool_results, compact)
+    md = convert_session(session, include_subagents, include_tool_results, compact, user_only)
 
     if args.output:
         Path(args.output).write_text(md)
