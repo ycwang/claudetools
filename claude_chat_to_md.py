@@ -33,6 +33,21 @@ from pathlib import Path
 from typing import TextIO
 
 
+_CODE_FENCE_RE = re.compile(
+    r"```(\w*)\n(.*?)```", re.DOTALL
+)
+
+
+def collapse_code_blocks(text: str) -> str:
+    """Replace fenced code blocks with a short summary line."""
+    def _replace(m: re.Match) -> str:
+        lang = m.group(1) or "code"
+        body = m.group(2)
+        n = body.count("\n")
+        return f"*[{lang}: {n} lines]*"
+    return _CODE_FENCE_RE.sub(_replace, text)
+
+
 CLAUDE_DIR = Path.home() / ".claude"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 
@@ -151,6 +166,36 @@ def parse_messages(jsonl_path: Path) -> list[dict]:
             if obj.get("type") in ("user", "assistant"):
                 messages.append(obj)
     return messages
+
+
+def format_tool_oneliner(content_block: dict) -> str:
+    """Format a tool_use content block as a compact one-liner."""
+    name = content_block.get("name", "Unknown")
+    inp = content_block.get("input", {})
+
+    if name == "Bash":
+        desc = inp.get("description", "")
+        cmd = inp.get("command", "")
+        label = desc or (cmd[:60] + "..." if len(cmd) > 60 else cmd)
+        return f"Bash: `{label}`"
+    elif name == "Read":
+        return f"Read `{inp.get('file_path', '')}`"
+    elif name == "Write":
+        return f"Write `{inp.get('file_path', '')}`"
+    elif name == "Edit":
+        return f"Edit `{inp.get('file_path', '')}`"
+    elif name == "Grep":
+        return f"Grep `{inp.get('pattern', '')}` in `{inp.get('path', '.')}`"
+    elif name == "Glob":
+        return f"Glob `{inp.get('pattern', '')}`"
+    elif name == "Agent":
+        desc = inp.get("description", "")
+        subtype = inp.get("subagent_type", "general-purpose")
+        return f"Agent ({subtype}): *{desc}*"
+    elif name in ("WebSearch", "WebFetch"):
+        return f"{name}: `{inp.get('query', inp.get('url', ''))}`"
+    else:
+        return f"{name}"
 
 
 def format_tool_use(content_block: dict) -> str:
@@ -282,7 +327,7 @@ def format_content(content: list | str) -> str:
     return "\n\n".join(parts)
 
 
-def convert_subagent(jsonl_path: Path, meta_path: Path | None) -> str:
+def convert_subagent(jsonl_path: Path, meta_path: Path | None, compact: bool = False) -> str:
     """Convert a subagent session into a Markdown section."""
     meta = {}
     if meta_path and meta_path.exists():
@@ -297,17 +342,66 @@ def convert_subagent(jsonl_path: Path, meta_path: Path | None) -> str:
     messages = parse_messages(jsonl_path)
     lines = [f"#### Subagent: {description}", f"*Type: {agent_type}*\n"]
 
+    pending_tool_oneliners: list[str] = []
+
     for msg in messages:
         role = msg.get("type", msg.get("message", {}).get("role", "unknown"))
         content = msg.get("message", {}).get("content", [])
-        formatted = format_content(content)
-        if not formatted:
-            continue
 
         if role == "user":
-            lines.append(f"**Prompt:**\n\n{formatted}\n")
+            # Tool result messages — skip in compact
+            if isinstance(content, list) and all(
+                isinstance(b, dict) and b.get("type") == "tool_result"
+                for b in content
+            ):
+                if not compact:
+                    formatted = format_content(content)
+                    if formatted:
+                        lines.append(f"{formatted}\n")
+                continue
+
+            if compact and pending_tool_oneliners:
+                lines.append("> " + " → ".join(pending_tool_oneliners) + "\n")
+                pending_tool_oneliners.clear()
+            formatted = format_content(content)
+            if compact:
+                formatted = collapse_code_blocks(formatted)
+            if formatted:
+                lines.append(f"**Prompt:**\n\n{formatted}\n")
+
         elif role == "assistant":
-            lines.append(f"{formatted}\n")
+            if compact:
+                text_parts = []
+                tool_oneliners = []
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            tool_oneliners.append(format_tool_oneliner(block))
+                        elif isinstance(block, dict) and block.get("type") == "text":
+                            text = block["text"]
+                            text = re.sub(r"<ide_opened_file>.*?</ide_opened_file>", "", text, flags=re.DOTALL)
+                            text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL)
+                            text = collapse_code_blocks(text)
+                            text = text.strip()
+                            if text:
+                                text_parts.append(text)
+
+                if text_parts:
+                    if pending_tool_oneliners:
+                        lines.append("> " + " → ".join(pending_tool_oneliners) + "\n")
+                        pending_tool_oneliners.clear()
+                    if tool_oneliners:
+                        lines.append("> " + " → ".join(tool_oneliners) + "\n")
+                    lines.append("\n\n".join(text_parts) + "\n")
+                else:
+                    pending_tool_oneliners.extend(tool_oneliners)
+            else:
+                formatted = format_content(content)
+                if formatted:
+                    lines.append(f"{formatted}\n")
+
+    if compact and pending_tool_oneliners:
+        lines.append("> " + " → ".join(pending_tool_oneliners) + "\n")
 
     return "\n".join(lines)
 
@@ -316,6 +410,7 @@ def convert_session(
     session: SessionInfo,
     include_subagents: bool = True,
     include_tool_results: bool = True,
+    compact: bool = False,
 ) -> str:
     """Convert a full session to Markdown."""
     messages = parse_messages(session.path)
@@ -327,7 +422,7 @@ def convert_session(
             agent_id = meta_file.stem.replace(".meta", "")
             jsonl_file = session.subagent_dir / f"{agent_id}.jsonl"
             if jsonl_file.exists():
-                subagents[agent_id] = convert_subagent(jsonl_file, meta_file)
+                subagents[agent_id] = convert_subagent(jsonl_file, meta_file, compact)
 
     # Build output
     lines = []
@@ -355,6 +450,42 @@ def convert_session(
     # Track which agent tool_use_ids map to which subagent
     agent_tool_use_map: dict[str, str] = {}
 
+    # In compact mode, accumulate tool-only assistant turns and flush them
+    # as a single line when we hit prose or a user message.
+    pending_tool_oneliners: list[str] = []
+    pending_agent_blocks: list[dict] = []  # Agent tool_use blocks to check for subagents
+
+    def flush_pending_tools() -> None:
+        """Emit accumulated tool one-liners as a collapsed line."""
+        if not pending_tool_oneliners:
+            return
+        lines.append("> " + " → ".join(pending_tool_oneliners) + "\n")
+        # Insert any subagent conversations
+        for block in pending_agent_blocks:
+            _insert_subagent(block)
+        pending_tool_oneliners.clear()
+        pending_agent_blocks.clear()
+
+    def _insert_subagent(block: dict) -> None:
+        """Insert subagent conversation for an Agent tool_use block."""
+        if not include_subagents:
+            return
+        tid = block.get("id", "")
+        if tid in agent_tool_use_map:
+            aid = agent_tool_use_map[tid]
+            lines.append(f"<details><summary>Subagent Conversation</summary>\n")
+            lines.append(subagents[aid])
+            lines.append("</details>\n")
+        else:
+            desc = block.get("input", {}).get("description", "")
+            for aid, md in subagents.items():
+                if desc and desc.lower() in md.lower() and aid not in agent_tool_use_map.values():
+                    lines.append(f"<details><summary>Subagent Conversation</summary>\n")
+                    lines.append(md)
+                    lines.append("</details>\n")
+                    agent_tool_use_map[tid] = aid
+                    break
+
     for msg in messages:
         role = msg.get("type", "")
         content = msg.get("message", {}).get("content", [])
@@ -365,72 +496,100 @@ def convert_session(
                 isinstance(b, dict) and b.get("type") == "tool_result"
                 for b in content
             ):
-                if include_tool_results:
+                if not compact and include_tool_results:
                     formatted = format_content(content)
                     if formatted.strip():
                         lines.append(f"<details><summary>Tool Result</summary>\n\n{formatted}\n\n</details>\n")
                 continue
 
+            if compact:
+                flush_pending_tools()
             formatted = format_content(content)
+            if compact:
+                formatted = collapse_code_blocks(formatted)
             if formatted.strip():
                 lines.append(f"## User\n\n{formatted}\n")
 
         elif role == "assistant":
-            formatted_parts = []
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                        if block.get("name") == "Agent":
-                            # Map this tool_use to subagent output
-                            desc = block.get("input", {}).get("description", "")
-                            # Find matching subagent by description
-                            for aid, md in subagents.items():
-                                if desc and desc in md:
-                                    agent_tool_use_map[block["id"]] = aid
+            if compact:
+                # Separate text blocks from tool_use blocks
+                text_parts = []
+                tool_oneliners = []
+                agent_blocks = []
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            if block.get("name") == "Agent":
+                                desc = block.get("input", {}).get("description", "")
+                                for aid, md in subagents.items():
+                                    if desc and desc in md:
+                                        agent_tool_use_map[block["id"]] = aid
+                                agent_blocks.append(block)
+                            tool_oneliners.append(format_tool_oneliner(block))
+                        elif isinstance(block, dict) and block.get("type") == "text":
+                            text = block["text"]
+                            text = re.sub(r"<ide_opened_file>.*?</ide_opened_file>", "", text, flags=re.DOTALL)
+                            text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL)
+                            text = collapse_code_blocks(text)
+                            text = text.strip()
+                            if text:
+                                text_parts.append(text)
 
-                        formatted_parts.append(format_tool_use(block))
-                    elif isinstance(block, dict) and block.get("type") == "text":
-                        import re
-                        text = block["text"]
-                        text = re.sub(r"<ide_opened_file>.*?</ide_opened_file>", "", text, flags=re.DOTALL)
-                        text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL)
-                        text = text.strip()
-                        if text:
-                            formatted_parts.append(text)
-                    elif isinstance(block, dict) and block.get("type") == "tool_result":
-                        if include_tool_results:
-                            r = format_tool_result(block)
-                            if r:
-                                formatted_parts.append(r)
+                if text_parts:
+                    # This turn has prose — flush any pending tools first, then emit
+                    flush_pending_tools()
+                    if tool_oneliners:
+                        lines.append("> " + " → ".join(tool_oneliners) + "\n")
+                        for block in agent_blocks:
+                            _insert_subagent(block)
+                    lines.append(f"## Assistant\n\n" + "\n\n".join(text_parts) + "\n")
+                else:
+                    # Tool-only turn — accumulate
+                    pending_tool_oneliners.extend(tool_oneliners)
+                    pending_agent_blocks.extend(agent_blocks)
+            else:
+                # Original verbose mode
+                formatted_parts = []
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "tool_use":
+                            if block.get("name") == "Agent":
+                                desc = block.get("input", {}).get("description", "")
+                                for aid, md in subagents.items():
+                                    if desc and desc in md:
+                                        agent_tool_use_map[block["id"]] = aid
 
-            formatted = "\n\n".join(formatted_parts)
-            if formatted.strip():
-                lines.append(f"## Assistant\n\n{formatted}\n")
+                            formatted_parts.append(format_tool_use(block))
+                        elif isinstance(block, dict) and block.get("type") == "text":
+                            text = block["text"]
+                            text = re.sub(r"<ide_opened_file>.*?</ide_opened_file>", "", text, flags=re.DOTALL)
+                            text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.DOTALL)
+                            text = text.strip()
+                            if text:
+                                formatted_parts.append(text)
+                        elif isinstance(block, dict) and block.get("type") == "tool_result":
+                            if include_tool_results:
+                                r = format_tool_result(block)
+                                if r:
+                                    formatted_parts.append(r)
 
-            # Insert subagent conversations after the assistant message that spawned them
-            if isinstance(content, list):
-                for block in content:
-                    if (
-                        isinstance(block, dict)
-                        and block.get("type") == "tool_use"
-                        and block.get("name") == "Agent"
-                    ):
-                        tid = block.get("id", "")
-                        if tid in agent_tool_use_map:
-                            aid = agent_tool_use_map[tid]
-                            lines.append(f"<details><summary>Subagent Conversation</summary>\n")
-                            lines.append(subagents[aid])
-                            lines.append("</details>\n")
-                        else:
-                            # Try to find by description match
-                            desc = block.get("input", {}).get("description", "")
-                            for aid, md in subagents.items():
-                                if desc and desc.lower() in md.lower() and aid not in agent_tool_use_map.values():
-                                    lines.append(f"<details><summary>Subagent Conversation</summary>\n")
-                                    lines.append(md)
-                                    lines.append("</details>\n")
-                                    agent_tool_use_map[tid] = aid
-                                    break
+                formatted = "\n\n".join(formatted_parts)
+                if formatted.strip():
+                    lines.append(f"## Assistant\n\n{formatted}\n")
+
+                # Insert subagent conversations after the assistant message that spawned them
+                if isinstance(content, list):
+                    for block in content:
+                        if (
+                            isinstance(block, dict)
+                            and block.get("type") == "tool_use"
+                            and block.get("name") == "Agent"
+                        ):
+                            _insert_subagent(block)
+
+    # Flush any remaining pending tools at end of conversation
+    if compact:
+        flush_pending_tools()
 
     return "\n".join(lines)
 
@@ -507,6 +666,10 @@ def main() -> None:
         "--no-tool-results", action="store_true", help="Exclude tool results"
     )
     parser.add_argument(
+        "--compact", "-c", action="store_true",
+        help="Compact output: tool calls as one-liners, no tool results, no code blocks",
+    )
+    parser.add_argument(
         "--output-dir", "-d", help="Output directory (for --all mode)"
     )
 
@@ -527,12 +690,13 @@ def main() -> None:
 
     include_subagents = not args.no_subagents
     include_tool_results = not args.no_tool_results
+    compact = args.compact
 
     if args.all:
         out_dir = Path(args.output_dir) if args.output_dir else Path(".")
         out_dir.mkdir(parents=True, exist_ok=True)
         for s in sessions:
-            md = convert_session(s, include_subagents, include_tool_results)
+            md = convert_session(s, include_subagents, include_tool_results, compact)
             ts = ""
             if s.timestamp:
                 try:
@@ -559,7 +723,7 @@ def main() -> None:
             print("Use --list to see available sessions.", file=sys.stderr)
             sys.exit(1)
 
-    md = convert_session(session, include_subagents, include_tool_results)
+    md = convert_session(session, include_subagents, include_tool_results, compact)
 
     if args.output:
         Path(args.output).write_text(md)
